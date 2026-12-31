@@ -1,0 +1,10 @@
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import './browser.js';
+const load=async p=>JSON.parse(await readFile(new URL(p,import.meta.url)));
+const model=await load('./forest.json');
+for(const {input,expected} of await load('./fixtures.json'))assert.equal(CropSense.forestPredict(model,input),expected);
+const fertilizer=await load('./fertilizer.json');
+assert.match(CropSense.fertilizerPredict(fertilizer,new URLSearchParams({crop:'rice',nitrogen:'80',phosphorus:'40',potassium:'40'})),/Balanced/);
+assert.throws(()=>CropSense.fertilizerPredict(fertilizer,new URLSearchParams({crop:'rice',nitrogen:'-1',phosphorus:'40',potassium:'40'})),/valid/);
+console.log('Browser crop and fertilizer inference checks passed.');

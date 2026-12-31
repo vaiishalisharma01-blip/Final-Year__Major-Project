@@ -12,6 +12,8 @@ import os
 import io
 import pickle
 import warnings
+import math
+from functools import lru_cache
 
 import numpy as np
 import pandas as pd
@@ -22,8 +24,12 @@ from markupsafe import Markup
 from PIL import Image
 from torchvision import transforms
 
-from utils.fertilizer_disc import fertilizer_disc
-from utils.model import ResNet9
+if __package__:
+    from .utils.fertilizer_disc import fertilizer_disc
+    from .utils.model import ResNet9
+else:
+    from utils.fertilizer_disc import fertilizer_disc
+    from utils.model import ResNet9
 
 warnings.filterwarnings('ignore')
 
@@ -55,19 +61,29 @@ DISEASE_MODEL_PATH = os.path.join(BASE_DIR, 'models', 'plant_disease_model.pth')
 FERTILIZER_CSV     = os.path.join(BASE_DIR, 'data', 'fertilizer.csv')
 
 # ── Load models at startup ───────────────────────────────────────────────────
-disease_model = ResNet9(3, len(DISEASE_CLASSES))
-disease_model.load_state_dict(
-    torch.load(DISEASE_MODEL_PATH, map_location=torch.device('cpu'), weights_only=False)
-)
-disease_model.eval()
+@lru_cache(maxsize=1)
+def get_disease_model():
+    model = ResNet9(3, len(DISEASE_CLASSES))
+    model.load_state_dict(torch.load(DISEASE_MODEL_PATH, map_location='cpu', weights_only=True))
+    model.eval()
+    return model
 
-# Load crop model once at startup (avoids per-request overhead and version issues)
 RF_MODEL_PATH = os.path.join(BASE_DIR, 'models', 'RandomForest.pkl')
-with open(RF_MODEL_PATH, 'rb') as f:
-    rf_model = pickle.load(f)
+
+@lru_cache(maxsize=1)
+def get_crop_model():
+    # Train reproducibly from the original dataset if a saved pickle cannot be read.
+    try:
+        with open(RF_MODEL_PATH, 'rb') as f:
+            return pickle.load(f)
+    except (ValueError, AttributeError, ImportError, TypeError):
+        from sklearn.ensemble import RandomForestClassifier
+        df = pd.read_csv(os.path.join(BASE_DIR, 'data', 'Crop_recommendation.csv'))
+        features = ['N', 'P', 'K', 'temperature', 'humidity', 'ph', 'rainfall']
+        return RandomForestClassifier(n_estimators=80, random_state=42).fit(df[features], df['label'])
 
 
-def predict_image(img_bytes, model=disease_model):
+def predict_image(img_bytes, model=None):
     """
     Transforms image bytes to tensor and predicts plant disease label.
 
@@ -79,13 +95,15 @@ def predict_image(img_bytes, model=disease_model):
         prediction (str): Predicted disease class name.
     """
     transform = transforms.Compose([
-        transforms.Resize(256),
+        transforms.Resize((256, 256)),
         transforms.ToTensor(),
     ])
     image = Image.open(io.BytesIO(img_bytes)).convert('RGB')
     img_tensor = transform(image)
     img_batch  = torch.unsqueeze(img_tensor, 0)
 
+    if model is None:
+        model = get_disease_model()
     with torch.no_grad():
         outputs = model(img_batch)
         _, preds = torch.max(outputs, dim=1)
@@ -108,7 +126,9 @@ def weather_fetch(city_name):
           Store it in an environment variable in production — never hardcode.
     """
     api_key  = os.environ.get('OPENWEATHER_API_KEY', 'YOUR_API_KEY_HERE')
-    base_url = 'http://api.openweathermap.org/data/2.5/weather'
+    if api_key == 'YOUR_API_KEY_HERE' or not city_name:
+        return None
+    base_url = 'https://api.openweathermap.org/data/2.5/weather'
 
     params = {
         'q':     city_name,
@@ -133,6 +153,7 @@ def weather_fetch(city_name):
 
 # ── Flask app ─────────────────────────────────────────────────────────────────
 app = Flask(__name__, template_folder='template')
+app.config['MAX_CONTENT_LENGTH'] = 10 * 1024 * 1024
 
 
 @app.route('/')
@@ -184,6 +205,8 @@ def predict_crop():
     except (KeyError, ValueError) as e:
         return jsonify({'error': f'Invalid input: {str(e)}. Please fill all fields correctly.'}), 400
 
+    if not all(math.isfinite(v) and v >= 0 for v in (N, P, K, ph, rainfall)) or ph > 14:
+        return jsonify({'error': 'Enter non-negative, finite values and pH between 0 and 14.'}), 400
     weather = weather_fetch(city)
     if weather is None:
         # Fallback: use city-based seasonal averages so the app works
@@ -203,9 +226,9 @@ def predict_crop():
     # Use DataFrame to preserve feature names matching the training data
     features = pd.DataFrame([[N, P, K, temperature, humidity, ph, rainfall]],
                              columns=['N', 'P', 'K', 'temperature', 'humidity', 'ph', 'rainfall'])
-    prediction = rf_model.predict(features)[0]
+    prediction = get_crop_model().predict(features)[0]
 
-    return jsonify({'prediction': prediction})
+    return jsonify({'prediction': str(prediction), 'weather_source': 'live' if weather else 'indicative'})
 
 
 @app.route('/recommend_fertilizer', methods=['POST'])
@@ -217,10 +240,15 @@ def recommend_fert():
     Form inputs: nitrogen, phosphorus, potassium, crop
     Returns: JSON with { prediction: <html_advice> }
     """
-    N    = float(request.form['nitrogen'])
-    P    = float(request.form['phosphorus'])
-    K    = float(request.form['potassium'])
-    crop = request.form['crop']
+    try:
+        N = float(request.form['nitrogen'])
+        P = float(request.form['phosphorus'])
+        K = float(request.form['potassium'])
+        crop = request.form['crop']
+        if not all(math.isfinite(v) and v >= 0 for v in (N, P, K)):
+            raise ValueError('Invalid nutrient values')
+    except (KeyError, ValueError):
+        return jsonify({'error': 'Enter valid non-negative N/P/K values and select a crop.'}), 400
 
     df = pd.read_csv(FERTILIZER_CSV)
 
@@ -236,6 +264,9 @@ def recommend_fert():
     diff_n = ideal_n - N
     diff_p = ideal_p - P
     diff_k = ideal_k - K
+
+    if diff_n == diff_p == diff_k == 0:
+        return jsonify({'prediction': '<h2>Balanced N/P/K</h2><ol><li><strong>Maintain soil health:</strong> Entered nutrients match reference targets.</li></ol>'})
 
     # Find the nutrient with the largest deviation (list avoids dict key collision)
     deviations = [
@@ -275,7 +306,8 @@ def detect_disease():
         prediction = predict_image(img_bytes)
         return jsonify({'result': prediction})
     except Exception as e:
-        return jsonify({'error': f'Image processing failed: {str(e)}'}), 500
+        app.logger.exception('Image processing failed')
+        return jsonify({'error': 'Unable to analyse this image. Try a clear leaf photo.'}), 400
 
 
 if __name__ == '__main__':
